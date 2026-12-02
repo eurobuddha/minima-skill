@@ -14,7 +14,7 @@ Notation: `[param:]` = required, `(param:)` = optional. Commands are typed into 
 getaddress
 ```
 
-Returns one of your 64 default Minima addresses — used to receive funds and as change addresses. Each address can be used securely 262144 (64^3) times. After heavy use you can wipe private keys from an online node with `vault`.
+Returns one of your default Minima addresses (64 on classic nodes; 32 block-as-keyuses, 8 on `-test`) — used to receive funds and as change addresses. Each address can be used securely 262144 (64^3) times. After heavy use you can wipe private keys from an online node with `vault`.
 
 Key response fields: `address` (0x hex), `miniaddress` (Mx form — interchangeable with 0x when sending), `publickey`, `script` (always `RETURN SIGNEDBY(<publickey>)` for default addresses), `default:true`, `simple:true`.
 
@@ -28,7 +28,7 @@ getaddress
 newaddress
 ```
 
-Creates a brand-new address that is NOT one of the 64 default change addresses. Use for a specific purpose (e.g. one address per invoice) or improved privacy. Same response shape as `getaddress` but `default:false`.
+Creates a brand-new address that is NOT one of the default change addresses. Use for a specific purpose (e.g. one address per invoice) or improved privacy. Same response shape as `getaddress` but `default:false`.
 
 ```
 newaddress
@@ -253,6 +253,14 @@ multisig action:post file:signed_multisig.txn
 
 ---
 
+- ★ **`multisig action:sign file:` signs the WHOLE imported transaction with every wallet key found in
+  input 0's state, and stock nodes do not check the other inputs (verified in source).** A crafted
+  `.txn` file can add a coin that one of your multisig keys spends **alone**: that key's own default
+  `RETURN SIGNEDBY(key)` address, or another multisig where it is the root key or 1-of-n. Your signature
+  then authorises that spend too. Before signing a received file, `txnimport` it and inspect every
+  input: all inputs must be at the one multisig address with identical terms (root key, required, key
+  list). Each `txnsign` also consumes a leaf.
+
 ## Coins (UTXOs)
 
 ### coins
@@ -262,7 +270,7 @@ coins (relevant:true) (sendable:true) (coinid:) (amount:) (address:) (tokenid:)
       (coinage:) (depth:) (checkmempool:) (order:asc|desc) (megammr:)
 ```
 
-Search for coins — yours (`relevant:true`) or anywhere in the unpruned chain (`relevant:false`, the default when other params are given).
+Search for coins — yours (`relevant:true`) or anywhere in the unpruned chain (`relevant:false`, the default when other params are given). Without `megammr:true`, "the unpruned chain" is the in-memory tree of ~1024 blocks: a deeper `depth:` silently returns only what that tree holds.
 
 - `sendable:true` — filter out coins locked in contracts
 - `coinid:` — one specific coin
@@ -557,6 +565,10 @@ txnoutput id:simpletxn amount:10 address:0xFED5..
 txnoutput id:simpletxn amount:4.5 address:0xFF.. storestate:false
 ```
 
+- **Send to the `Mx…` form to get node-side typo detection.** `txnoutput address:Mx…` (and `send`) goes
+  through `Address.convertMinimaAddress`, which re-verifies the 4-byte SHA3 checksum and throws
+  `Invalid MxAddress - checksum wrong`. A mistyped `0x…` address has no checksum and is accepted.
+
 ### txnstate
 
 ```
@@ -742,6 +754,10 @@ postfrom data:0x0000.. mine:true
 ```
 
 ---
+
+> ★ `postfrom` builds internal `txnmmr`/`txnpost`/`txndelete` commands from the transaction id in `data:` and runs
+> them as admin — an unvalidated id is admin command injection for non-admin callers. See
+> `native-android-ipc.md` → command injection.
 
 ## Scripts
 

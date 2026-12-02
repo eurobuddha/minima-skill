@@ -29,7 +29,7 @@ one that embeds `minima.jar`). Substitute your node's real package everywhere.
   `archive`, `restoresync` open a raw socket inline on the main thread →
   `NetworkOnMainThreadException` is swallowed → the user sees "Could not connect to Archive
   host!" though the host was never contacted.
-- **`getaddress` rotates.** It returns a different one of the node's 64 permanent keys on
+- **`getaddress` rotates.** It returns a different one of the node's permanent keys (64 classic, 32 block-as-keyuses, 8 on `-test`) on
   every call. Never treat it as stable identity.
 - **Pin `com.h2database:h2:2.1.214`.** 2.4.240 fails Android's ART verifier and hangs the
   node on "Syncing…".
@@ -301,8 +301,8 @@ dedup will not catch them.
 
 ## Other IPC truths
 
-- **`getaddress` rotates across the 64 default keys.** Two back-to-back calls return
-  different `publickey`/`miniaddress`. All 64 are permanent keys the node controls, so any
+- **`getaddress` rotates across the default keys** (64 on classic nodes, 32 on block-as-keyuses builds, 8 on `-test` — read `keys`, never hard-code 64). Two back-to-back calls return
+  different `publickey`/`miniaddress`. All of the node's default keys (64 classic, 32 block-as-keyuses, 8 on `-test`) are permanent keys it controls, so any
   returned key is yours to sign with — but never treat "whatever `getaddress` returned this
   session" as stable identity. Persist **one** chosen address+pubkey once (in prefs) for
   anything others address coins to. To test "is this coin mine", match the pubkey against the
@@ -321,6 +321,17 @@ dedup will not catch them.
   `response.txpows[].body.txn.inputs[].coinid` → that txpow's `txpowid` is the real one.
 
 ---
+
+- **Stock Minima Core (Play Store, no MDS) over IPC:** a non-ADMIN companion is refused `send`, `txnsign`,
+  `seedrandom` and `vault` with no prompt; read-only commands such as `runscript` are answered at once. A
+  companion that must sign without ADMIN has to hold its own keys (and its own leaf discipline — see
+  `key-security-wots.md`) and post via `postfrom`.
+- **Minima Core 1.8+ chunks IPC replies over 64 K** (`<prefix>.RESPONSE_CHUNKED` with `_SIZE`/`_POS` extras); clients
+  must reassemble (off the main thread). Even so, never read whole tables: an unbounded `scripts` read on a node
+  polluted with pool rows produced a ~131 K-char reply that killed the receiving app — keep your own registry and
+  look rows up one `scripts address:` at a time.
+- **An in-process (embedded) node answers file `get` with a `file://` path** where IPC callers get a `content://`
+  grant — code moved from a companion into a host must accept both.
 
 ## H2 VerifyError on Android — pin the dependency
 
@@ -433,13 +444,33 @@ command with a boolean extra so old/new client/node pairings keep working. Field
 - The sender must HOLD the signature permission it defines (defining ≠ holding), and
   `checkSignatures` needs package visibility on Android 11+ (`<queries>`) or every
   correctly-signed caller reads as UNKNOWN_PACKAGE.
-- Send with `intent.setPackage` (explicit); target replies at the caller only; on API 34+ require
-  `getSentFromPackage()` to agree with any claimed package — every other identifying extra is
-  self-declared. Authenticate by verified signature, never by a caller-supplied package name.
+- Send with `intent.setPackage` (explicit); target replies at the caller only; on API 34+
+  `getSentFromPackage()` is NULL unless the sender opted in
+  (`BroadcastOptions.setShareIdentityEnabled(true)`), so "reject only a non-null mismatch" is
+  bypassed by simply not opting in — use trust-on-first-use (once a package has proven its identity,
+  drop every later unproven claim of it) and opt your own companions in. Every other identifying
+  extra is self-declared. Authenticate by verified signature, never by a caller-supplied package name.
 - Reserve the transport's own application strings from IPC clients, or any client can forge
   protocol-internal messages as the user.
 - Derive FileProvider authorities from `${applicationId}`, never a fixed string — a fixed
   authority makes two SKUs of one codebase `INSTALL_FAILED_CONFLICTING_PROVIDER`.
+
+- **Internal alarm/boot receivers must be `exported="false"`.** An exported alarm receiver without a
+  permission let any app trigger the node's foreground-service start; explicit immutable
+  PendingIntents still reach a non-exported receiver.
+
+- ★ **Keep a node table in the companion SDK, not one hard-wired node.** Use `{package, IPC action
+  prefix}` rows for every node app a companion should reach: the official node app plus any
+  forks. Build every action and extra key per node prefix. One namespace refactor hard-wired
+  discovery to a fork's packages, and 33 companion apps silently lost the official node. When
+  more than one node app is installed, show a chooser instead of picking one.
+- **Sideloaded APKs can be blocked by Google Play Protect ("Harmful app blocked").** Only the user
+  can click through, and only a Play Protect appeal from the publisher removes it. Document this on
+  the download page.
+- **Device test automation:** launch with `am start -n <component>`, never `adb shell monkey`,
+  which turns auto-rotate back on when it exits. `uiautomator dump` fails on an animating screen
+  and leaves the PREVIOUS dump file in place: delete the file first and require "dumped" in the
+  output. Never script taps that move real funds without a fresh, per-task go-ahead.
 
 ### Command strings are an injection surface
 
@@ -449,6 +480,28 @@ semantics: any untrusted text interpolated into a command is injection. A pasted
 command. Validate at one choke point BEFORE a command string exists (strict no-whitespace
 patterns, address/amount format checks). Also: megabyte-scale `datahex:` parameters are dropped
 by the tokenizer — use file-based hand-off for big payloads in both directions.
+
+- ★ **The tokenizer's full rules (verified in node source):** EVERY `;` splits, even inside quotes and JSON, and each
+  piece runs with the caller's rights (admin for desktop hosts and embedded transports); the chain stops at the
+  first `status:false`. A quoted value ends at the FIRST `"` — `\"` is not an escape. The LAST of a repeated
+  parameter wins, and brackets are counted even inside JSON strings, so data like
+  `}x address:0xEE amount:5000 state:{} debug:y{` inside `state:{"n":"<data>"}` replaces `address:`/`amount:`;
+  in a quoted slot a `[` or `{` swallows the FOLLOWING parameters (`backup file:"my[b" password:x` writes a
+  backup with NO password). A tab starts a new parameter. **Reject** values containing `;`, `"`, `\`, brackets
+  where not expected, or `[\x00-\x1f\x7f]` — or send hex. Never escape. (A node-side fix refuses a parameter named
+  twice; do not rely on it.)
+- ★ **On-chain STRING state can contain `;`** (an ordinary `send state:{"9":"[1];send …;[2]"}` stores it), so any app
+  that copies foreign coin state into `txnstate value:`, `hash data:`, `txnoutput address:` or `runscript
+  script:"…"` is injectable with no quotes needed. Shape-validate every value from chain state, relays, peer
+  messages, backup files and pages (hex / plain decimal) before it reaches a command, AND add one refusal at the
+  lowest transport. Live in several shipped apps: pool discovery reading sentinel-address state, a wager app,
+  a chat receipt's `from` field.
+- ★ **`postfrom` is an admin-escalation path:** it takes a transaction id from the caller's `data:` and builds
+  internal commands (`txnmmr id:`, `txnpost id:`, `txndelete id:`) that run as admin, split on `;`. An id of
+  `x;<admin command>` (after creating row `x`) ran `removescript` for a non-admin IPC caller on the stock jar
+  (proven on a private `-test` node). Restrict ids to `[A-Za-z0-9_-]{1,64}`; ~22 commands build internal command
+  strings from caller input — audit them all. Do not "fix" it by making `postfrom` admin-only: non-admin
+  companions legitimately post with it.
 
 ### Services, scheduling, and the OS
 
@@ -471,6 +524,30 @@ by the tokenizer — use file-based hand-off for big payloads in both directions
 - There is no SHA3 JCA provider on Android — inject one (BouncyCastle) at the top of EVERY
   process entry point, not just the main activity (onboarding flows run before it).
   `BigInteger.TWO` is API 33+ — test on your minSdk.
+
+### Chat notifications
+
+- **One channel per sound.** A channel's sound is fixed once created, so a sound change needs a new
+  channel id (`…_v2`), and two chat protocols with different sounds need two channels. Request
+  `POST_NOTIFICATIONS` separately (API 33+), suppress while the thread is on screen, and log
+  "notify posted" so delivery and display can be told apart.
+- **"No notification" is two different bugs.** Before touching code, check ringer mode (Vibrate mutes
+  the notification stream), channel importance/vibration, and `adb shell dumpsys notification` history
+  for your tag — absence of a record is equally consistent with no inbound message ever reaching the
+  drainer. Reproduce by sending from a node and grepping the app log; a mailbox-delivered test can
+  take up to the poll interval.
+- **`adb install -r` kills the embedded node service and it does NOT restart by itself** (companion
+  services do). Relaunch the app (e.g. `adb shell monkey -p <package> -c android.intent.category.LAUNCHER 1`)
+  and wait for the transport to report subscribed before timing anything.
+- **Never bump an SQLite schema version just to run a one-off data fix.** `SQLiteOpenHelper` refuses
+  a database newer than itself, so any user who downgrades a sideloaded APK loses the chat database.
+  Run idempotent purges in `onOpen` instead.
+- **Global screenshot policies re-apply on every resume.** If an app clears `FLAG_SECURE` when
+  "allow screenshots" is on unless the activity is on a hard-coded sensitive list, every new screen
+  showing keys or backup secrets must be added to that list.
+- **Wakelocks:** a CPU wakelock held for the service's lifetime dominated idle drain; release it
+  with the screen off when the DHT is not routing, and open a short (~60 s) catch-up window from an
+  idle-allowed alarm every 10–20 min. Mining holds its own lock until the node reports it finished.
 
 ### Heap and storage reality on phones
 

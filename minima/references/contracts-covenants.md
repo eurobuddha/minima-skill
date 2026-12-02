@@ -240,7 +240,7 @@ txncreate → txninput(phase-2 coin)
 - **Unsafe if you skip `SAMESTATE`:** pinning only the values you *read* lets whoever
   builds the next txn silently rewrite the rest — assert the whole region unchanged.
 - **VM gotchas that silently break this contract:** no underscores in variable names;
-  `@BLKNUM` is broken on synced nodes (use `@COINAGE`); unset STATE ports crash the
+  prefer `@COINAGE` for relative windows (`@BLKNUM` = older name for `@BLOCK`; absolute deadlines need a block-time margin); unset STATE ports crash the
   Java VM (set unused ports to 0); `VERIFYOUT(... FALSE)` with `storestate:true` (or
   the reverse) is silently rejected; `NUMBER()` overflows on a 32-byte hash, so you
   MUST `SUBSET(0 4 h)` first.
@@ -596,6 +596,27 @@ then scans that address for reserves.
 
 ---
 
+### Operating pools
+
+- ★ **Track your own pool address with `trackall:true`.** The reserve coins are stateless, so under
+  `trackall:false` they are never "relevant". Once they age past a light node's window, the owner's own
+  node can no longer see, spend or `megammrsync` them (a fleet-wide pool lock-up after the Nov 2026
+  split). Re-assert `newscript trackall:true script:<pool script>` for every owned pool on each app
+  start, rebuilding the script from the stored recipe if it was never saved. This is the opposite of the
+  shared-covenant rule above: a per-pool address only collects your own reserves.
+- **Recovering reserves that aged out:** find them on an **unpruned** MegaMMR node
+  (`coins megammr:true address:<pool>`), `coinexport` there **immediately** before importing (proofs go
+  stale against the moving MMR), then `coinimport … track:true` and **check `status:true`**. A backup's
+  stored `coinexport` blobs expire, and a restore that discards a failed import reports success. Backups
+  must store the *recipe* (tokenid, payout address, owner key, KMIN). Re-derive the address, then look
+  up the current coins, and never trust stored coinids or proofs. Scope `megammr:true` to one pool
+  address, never to a shared sentinel registry scan.
+- **"No pools" says nothing about the owner key.** Discovery that drops unfunded-looking pools before
+  checking ownership hides a stranded pool completely. Test reserves and key separately.
+- **A refused post must release its input claims.** When `txnpost` answers `status:false` (nothing
+  broadcast), free exactly that transaction's claimed coins. Otherwise the pool's live reserve stays
+  excluded from every later trade on that device. Unanswered or pending posts stay held.
+
 ## 7. Prediction-market / escrow covenant
 
 The live productization of the multi-phase style (section 2), but arbiter-based rather
@@ -746,6 +767,10 @@ implementation genericised: no exchange- or token-specific assumptions in the le
 
 ---
 
+> Production hardening of this pattern (a mainnet v1.3 script, timelock ordering against measured block-time
+> spread, the Ethereum leg, maker/taker engine rules) is in `references/atomic-swaps-trading.md`. Note the claim
+> branch above has no deadline: after the timeout, claim and refund race.
+
 ## 10. ELTOO / floating coins & payment channels
 
 An off-chain payment channel where the two parties exchange signed states off-chain
@@ -894,6 +919,21 @@ Findings from formal reviews of live contracts and the node's own VM audit. ★ 
   64 KB values), and the ~8.4–12 KB spend-time WOTS signature must fit under the same 64 KB
   TxPoW cap as your state and token data.
 
+- ★ **Every counterparty-written state port must be type-checked in-script.** KISS has no short-circuit `AND`, aborts
+  on an absent port and throws on `EQ` across types — so a counterparty who omits or mistypes a port can make a
+  branch impossible. Seen live: a wager covenant where a taker who omitted two ports made the house's reveal
+  impossible (every open offer a certain loss); an HTLC lock with a non-HEX owner or non-NUMBER timelock that was
+  unclaimable and unrefundable. Assert `HEX(x) EQ x` / `NUMBER`-typed values before use, and have apps refuse to
+  commit against a coin whose state types are wrong.
+- ★ **`SAMESTATE` ignores type** — a partial filler of an order covenant rewrote a remainder port's type and bricked
+  the remainder. Pin each immutable port with explicit `EQ` comparisons (cost: script size; one fix landed at
+  1195 chars, so check the limit).
+- ★ **A length check on state needs a HEX type check first** (`LEN` counts characters of a STRING but `SHA2`
+  hashes its bytes) — see `atomic-swaps-trading.md` §1.
+- **Don't harden a broken covenant by skipping odd-looking state in the app** — that let a cheating party win by
+  timeout. The fix is a v2 covenant that constrains the ports; until then remove the product and give holders of
+  open offers a settle/cancel path before shipping the removal.
+
 ## Cross-chain bridge/swap patterns (Minima ↔ Ethereum)
 
 Generic architecture lessons from operating a production bridge (the Minima-side dollar token is
@@ -910,8 +950,10 @@ names only the Ethereum ERC-20 leg):
 - ★ **The verified source on the block explorer (Exact Match) is what runs — not the
   repository.** If the repo has drifted, say so and point auditors at the verified source.
   Publish the trust model openly (custody keys, no multisig/timelock, backing policy).
-- ★ **Minima-side balances cannot be third-party audited** (pruned history + untracked-address
-  blindness), and a total-supply mint is a ceiling, not circulation. Publish the issued-claim
+- ★ **Minima-side balances cannot be audited from a standard node** (pruned history + untracked-address
+  blindness) — only someone running (or trusting) an UNPRUNED MegaMMR node can read an address's
+  current coins (`coins megammr:true address:<a> tokenid:<id>`); no one can see past balances or
+  enumerate holders, and a total-supply mint is a ceiling, not circulation. Publish the issued-claim
   figure, mark Minima-side figures as attestations vs the Ethereum side's verifiable
   `balanceOf`, and anchor token authenticity in the full published tokenid (`webvalidate`),
   never a name.
@@ -923,3 +965,21 @@ names only the Ethereum ERC-20 leg):
   so select and display assets by contract address; freeze the reviewed owner/RPC/chain/token/fee
   through signing and invalidate stale preflights; reject malformed/partial event-log batches
   before advancing a scan cursor, or the engine skips unread events forever.
+
+- **A `pause()` on the deposit contract usually gates only `deposit()`.** Withdraw, batch-withdraw and
+  user `refund` keep working, and the reverse direction (MxUSD → USDT payouts from a hot wallet) is not
+  stopped at all. Reopening needs **both** the front end and the contract restored: a reverted page in
+  front of a paused contract makes every web deposit revert. Check `paused()` before and after.
+- **Only a mined-and-reverted transaction is a terminal failure.** A one-off RPC error such as `-32603`
+  on `eth_getTransactionCount` before signing wrote a terminal `withdrawal_failed` and stranded a sweep.
+  Pre-signing RPC errors must leave the row retryable.
+- **Gate the deposit sweep on a verified on-chain payout** (see the MEG item in node-operations). That
+  makes a separate irreversible "disable refund" write unnecessary: the sweep is what closes the refund
+  window.
+- **Deploy hygiene that made an unwanted deploy harmless:** build and tag the image completely before
+  touching any container, gate on zero in-flight deposits, health-check the API before the processors
+  start, and tag a rollback image first (rollback = retag + recreate, about 1 minute). A detached deploy
+  (`nohup setsid …`) survives a dropped SSH session, and for the same reason it will not stop when told
+  to: name the point of no return before launching. An `.env` change takes effect only when containers
+  are **recreated**. Never check "still running" with `pgrep -f <script>`, because it matches the
+  checking command itself.

@@ -174,6 +174,28 @@ When correctness matters, prefer the node over either explorer.
 
 ---
 
+### Operating the open-source explorer stack
+
+- **The explorer ingests every TxPoW the node saw**, so several block rows per height (orphans) are
+  normal. A separate validator marks `on_chain` with `txpow onchain:<id>` but only re-checks rows from
+  about the **last 2 hours**. After the backing node switches chain (fork recovery, re-import), every
+  older row keeps its old flag. In one split the explorer showed the wrong block at 5,502 of 6,657
+  heights, displayed 3,826 off-chain transactions as confirmed, and hid 700 real ones. Fix: re-flag a
+  height range using `txpow block:<n>` from the node as truth (it works for any height the node serves),
+  then resync the search index. Re-run after **every** chain switch.
+- **Heavy aggregate jobs can starve the whole box.** A "top holders" full scan of the coins table
+  (about 11 h) was re-launched every 5 minutes by a process-manager `cron_restart` on top of its own
+  internal schedule, with no overlap guard. 100+ copies saturated the disk (load about 155, I/O wait),
+  the explorer DB ran out of connections, and the index froze for 10 days. Fixes: a single-flight guard,
+  no external restart cron on self-scheduling apps, and `SET PERSIST max_execution_time=900000` as a
+  server-side SELECT backstop. A bigger box would not have helped. To spot I/O wait: high load + free RAM
+  + moderate CPU. Prepared statements show as `Execute` in the process list, not `Query`.
+- **Search-index co-tenancy:** a Typesense container with an fd soft limit of 1024 failed its hourly
+  snapshot (`Too many open files`), stepped down and left the cluster leaderless for about 13 hours.
+  Set `ulimits: nofile 65535`. Container uptime is not outage duration.
+- **Bound every explorer DB query by block range.** An unbounded `COUNT(DISTINCT block)` over all
+  TxPoWs runs for minutes.
+
 ## Offline contract testing — the minima-vm bench
 
 **minima-vm** is a native C++ command-line bench that runs the KISS VM offline. It executes any KISS
@@ -264,3 +286,8 @@ relying on it.
 - **Checking whether a GitHub repo exists:** `gh repo view <slug> --json visibility`, never an
   anonymous fetch — a private repo and a nonexistent repo both 404 anonymously (three "missing"
   source repos were simply private).
+
+- **When packaging an AI-assistant setup into a repo, commit the instructions, skills and plugins
+  but NO permission allow-rules** (for example no `permissions.allow` in a committed
+  `.claude/settings.json`). Pre-granted permissions change what an agent may do without asking for
+  everyone who clones the repo. Each developer sets their own.

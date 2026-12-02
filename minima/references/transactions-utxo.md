@@ -298,6 +298,13 @@ nodes or reconstruct it, take the **byte-exact** token object from
 
 ---
 
+- ★ **Duplicate state ports: KISS reads the FIRST entry, `coins simplestate:true` shows the LAST.** A transaction
+  can carry the same port twice; any fund-deciding app read must use the raw state array's first entry for that
+  port, exactly as the VM does (proven on a `-test` chain; a lock reader that used the simplestate view could be
+  shown different terms than the contract enforces).
+- **One transaction's state is shared by all its outputs** — N coins needing different state (e.g. N HTLC locks with
+  different hashlocks) need N transactions.
+
 ## The canonical manual build sequence
 
 For anything beyond a plain wallet send — precise coin control, script addresses,
@@ -610,3 +617,54 @@ An oversized TxPoW is accepted to the mempool (`status:true`) and **silently nev
   from `coins` JSON re-serializes with different key order → different tokenid → consensus drops
   the transaction SILENTLY after a *successful* async `txnpost` ("TokenID in Coin input doesn't
   match token") — burning a WOTS leaf per attempt. Add a loud pre-signing byte-equality gate.
+
+- **The wallet spends only coins with ≥3 confirmations** (`GlobalParams.MINIMA_CONFIRM_DEPTH = 3`): `send`,
+  `consolidate` and splits refuse `coinage:` below 3 ("Coinage MUST be >= 3"), and change from a transaction with
+  one confirmation is not yet `sendable`. Chained sends must wait for `balance` sendable, not for "my last
+  transaction confirmed".
+- **Several lookups match hex case-sensitively:** `balance tokenid:` (send it upper-case), `scripts address:`, and
+  state filters (`statecheck:`/`state:` values are stored `0x`-prefixed UPPERCASE; a lowercase or bare filter
+  silently returns empty).
+- **Default payout state:** `txnoutput` defaults to `storestate:true`; a covenant payout you hand to a user should
+  be `storestate:false` unless the script pins it, or stateless-only consumers (e.g. pool covenants) refuse it.
+- **`txnpost` replies carry the REAL output coin ids** (the node precomputes them) even though the returned TxPoW id
+  is pre-mining.
+
+## Two-party transactions across nodes
+
+**Proven flow (two wallets, two nodes, one transaction):**
+```bash
+# taker (builds)
+newscript script:"RETURN SIGNEDBY(0x<makerPubkey>)" trackall:false   # a node cannot txninput a coin whose script it lacks
+txncreate id:fill
+txninput id:fill coinid:<takerCoin>  scriptmmr:true
+txninput id:fill coinid:<makerCoin>  scriptmmr:true
+txnoutput ...                                                          # all outputs, incl. both parties' change
+txnsign id:fill publickey:auto                                         # reports what it could not sign under `nonsimple`
+txnexport id:fill                                                      # witness (scripts + MMR proofs) travels in the export
+# maker (co-signs)
+txnimport data:<export>
+txnsign id:fill publickey:<own key>   txncheck id:fill   txnpost id:fill
+```
+
+- **A node cannot `txninput` a coin at an address whose script it does not know** ("SERIOUS ERROR script missing
+  for simple address"). The owner publishes the script (`scripts address:<addr>`); the spender registers it with
+  `newscript … trackall:false` first (the parameter is `trackall`, not `track`).
+- ★ **Never run `txnbasics` on an imported transaction built with `scriptmmr:true`** — it duplicates the proofs
+  ("Burn with non unique CoinIDs … uniquesize:2 txncoins:4") and the transaction dies. Both parties' signatures
+  survive export/import.
+- **Track a co-signed fill by its deterministic output coin ids** (`txnview` shows them before signing; `coins
+  coinid:` finds them once mined) — but see `transaction-evidence.md`: coin ids alone are not a receipt.
+- **Old foreign coins (light nodes):** a node without a filled MegaMMR sees only coins inside its chain window
+  (~1024 blocks mainnet; `-testchainlength`, default 32, on `-test`). Three proven ways to spend a counterparty coin
+  of any age: (A) owner `coinexport coinid:` → spender `coinimport data: track:false` → normal build (the owner,
+  even light, can export its own relevant old coin; the import is verified byte-exact against the importer's MMR;
+  never `track:true`, it pollutes relevant coins); (B) spender adds its own inputs first with `scriptmmr:true`, then
+  the foreign coin LAST with `txninput coindata:<export>` and NO `scriptmmr` (with it the proof is empty and
+  `txncheck` throws IndexOutOfBounds) plus `txnscript`; owner `txnimport` → `txnmmr` → sign → check → post;
+  (C) the owner builds its own input+outputs, the counterparty adds its leg. An exported proof is pinned ~256
+  blocks behind the exporter's tip and imports only while that block is still in the importer's tree (≈768
+  blocks on mainnet, estimated). `coinexport`/`coinimport` are callable at READ permission.
+- **Python `decimal`'s default 28-digit context rounded a 39-digit change amount** and the node rejected the
+  transaction ("Invalid Transaction Inputs and Outputs"). Set `getcontext().prec = 64`; the node stores 45-digit
+  amounts exactly.

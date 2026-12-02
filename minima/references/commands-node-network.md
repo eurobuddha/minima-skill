@@ -91,7 +91,7 @@ txpow block:200
 txpow onchain:0x000..
 ```
 
-> ⚠️ **Hazard — the unpruned window.** `txpow address:` (and `block:`/`onchain:`) only search the **unpruned** chain — roughly the last ~13,000 blocks from tip. An empty result does NOT mean "no history", just "nothing recent". Older data needs an archive node — and even there, pruned archive blocks keep only the block-level TxPoW with its `txnlist`: the per-transaction `body.txn.inputs`/`outputs` come back as `[]` (that data is gone from the archive format itself). Coin creation/spend history survives via the MMR — use `archive action:addresscheck` for old activity.
+> ⚠️ **Hazard — the unpruned window.** `txpow address:` (and `block:`/`onchain:`) only search the **unpruned** chain — roughly the last ~13,000 blocks from tip for `address:`/`block:` (`onchain:` in practice found only ~20 hours back — see the verified-behaviours section). An empty result does NOT mean "no history", just "nothing recent". Older data needs an archive node — and even there, pruned archive blocks keep only the block-level TxPoW with its `txnlist`: the per-transaction `body.txn.inputs`/`outputs` come back as `[]` (that data is gone from the archive format itself). Coin creation/spend history survives via the MMR — use `archive action:addresscheck` for old activity.
 
 ### printtree
 
@@ -118,6 +118,8 @@ Show whether the calling MiniDapp is in READ or WRITE mode (MDS context). Useful
 ```
 checkmode
 ```
+
+> Exists only for MiniDapp sessions: a plain node / RPC / IPC caller gets "Command not found".
 
 ### checkpending
 
@@ -344,7 +346,7 @@ Reset the entire system from an archive export file:
 reset archivefile:archiveexport-jul23.gz action:seedsync keyuses:1000 phrase:"ENTER 24 WORDS HERE"
 ```
 
-> ⚠️ Minima signatures are **stateful**: every time you seed-resync you must set `keyuses:` *higher* than any previous value (default 1000, max 262144 per key), or you risk reusing signature slots.
+> ⚠️ Minima signatures are **stateful**: every time you seed-resync you must set `keyuses:` *higher* than any previous value (default 1000; the last valid classic leaf is 262143 and a figure ≥262144 WRAPS to leaf 0 — keep restores ≤ ~250,000; see `node-operations.md` Case 3), or you risk reusing signature slots.
 
 ### vault
 
@@ -743,3 +745,21 @@ Verified against the current command source tree — don't burn time hunting for
   delegates seed recovery to `archive`.
 - **`tokens action:import/export`** moves the byte-exact token record (export as MiniData);
   descriptions of these as key-management commands in older notes are wrong.
+
+- ★ **`maxverify` returns `status:true` even for a BAD signature. The verdict is
+  `response.valid`.** `verify` (wallet keys) returns `status:false` for a wrong signature. A
+  Maxima public key verifies only with `maxverify`, never with `verify`. Use different mocks for
+  the two so that mixing them up fails a test. (Checked live.)
+- **Telling "unknown" from "not yet mined":** `txpow onchain:<id>` gives `found:false` in BOTH
+  cases. `txpow txpowid:<id>` gives `status:false` with error `TxPoW not found : <id>` only when
+  the node does not know the transaction at all. Known but not on chain means 0 confirmations.
+  Only "TxPoW not found" (after a fresh check) may release a payout or a reservation. An error or
+  timeout stays UNKNOWN.
+- ★ **`coins address:` without `megammr:true` searches only the node's in-memory block tree
+  (~1024 blocks; trimmed back to 1024 once it reaches ~1124).** For a deeper `depth:` it returns
+  whatever the tree holds instead of refusing, so a stepped backfill "finishes" over blocks it
+  never read. The exception is relevant unspent coins, which are carried into the tree root and
+  stay readable at any age. Cap scans at the tree, and tell users plainly that older history
+  could not be read.
+- **`restoresync` rejects a `keyuses:` argument but adds +256 to every key's uses on its own**
+  (`updateIncrementAllKeyUses`, default 256). (Checked against node source.)

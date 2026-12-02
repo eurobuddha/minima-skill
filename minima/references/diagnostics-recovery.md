@@ -188,6 +188,18 @@ amount (`total` is the token *supply*) — display `confirmed`. Full runbook:
 
 ---
 
+- ★ **Phantom balance (confirmed, unspent, never sendable):** a coin imported with `coinimport track:true` and then
+  spent stays "unspent" in the node's relevant set forever — its spent copy is not relevant, so the spend is never
+  marked — and `cointrack enable:false` cannot remove it (NullPointerException: coin is null). Import a foreign
+  coin only while it is unspent (`checkmempool:true`), never import the coin you are about to spend, and prefer
+  `track:false`. Cleared by `megammrsync action:resync`.
+- **`balance` throws NPE after a MegaMMR resync** when a token coin came back without token details
+  (`coin.getToken() == null`); on Android core the null also poisoned the imported-token cache so every token
+  lookup failed until restart. Fixed by a `balance` patch upstream; a test must actually create a null-token coin
+  to prove the fix (the first "fix" only covered one of three crash points).
+- **`MinimaAPILogger "Invalid ResponseID"` bursts** are two in-process engines logging each other's replies — normal
+  in small numbers; hundreds mean a command-thread backlog draining after timeouts (you are over-querying the node).
+
 ## Reading-the-chain pitfalls
 
 - **`coins relevant:true` is not a full ownership view.** It includes imported watch-only
@@ -333,3 +345,14 @@ with nothing moved.
   node ships); and two node lineages have mutually unreadable DB formats (H2 MVStore 2 vs 3)
   where the newer engine *wipes* SQL databases on a format clash — never point two node versions
   at one data folder.
+
+- ★ **Test stand-in nodes must behave like the real one** — nearly every serious bug in one review round had green
+  tests because the fake node was kinder. A stand-in must: split on every `;` (trim, stop at first failure, one
+  reply per piece) and take the LAST duplicate parameter; end a quoted value at the first `"`; never return a spent
+  coin from `coins` (spent/unknown → `[]`); derive output coin ids from the FIRST input; return `txnpost`'s
+  pre-mining id; answer "Command not found" for `checkmode` outside MDS; refuse `send`/`consolidate` with
+  coinage < 3; store `newscript` rows as `simple:false`; match `scripts address:` case-exactly.
+- **Every fix round needs a fresh adversarial review** — first fixes repeatedly introduced new faults (a hardening
+  that enabled grief-by-timeout; "done = my coin spent"; an optional peer-list hardening that stopped a node with
+  many dead saved peers from ever seeding). Ask reviewers "worse than the released build in any scenario?" from
+  round one.

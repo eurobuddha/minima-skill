@@ -185,9 +185,11 @@ The default P2P port is 9001; nodes accepting incoming connections additionally 
 ## Protocol facts that surprise implementers
 
 - ★ **The seed is NOT BIP39: it is `SHA3-256(UPPERCASE space-joined phrase)`** — no PBKDF2, no
-  checksum, no wordlist validation. A lowercased phrase hashes to a different, valid-looking,
-  *empty* wallet with no error anywhere. Always uppercase before hashing; never validate phrases
-  against BIP39 wordlists.
+  checksum. A lowercased phrase hashes to a different, valid-looking, *empty* wallet with no error
+  anywhere. Always uppercase before hashing. The WORD LIST is the standard English BIP39 2048 (same
+  order) and the restore parser rejects unknown words ("Unknown BIP39 word found!" — it splits on
+  spaces only, so normalise newlines/pasted numbers first); what does not exist is the BIP39
+  checksum — never add a checksum gate (any-phrase restores skip the list entirely).
 - **Wire-codec field order is protocol, not style.** A reimplementation that reorders one
   serialized field silently breaks interop with classic nodes while both sides still work
   against themselves. Gate any port with byte-exact golden vectors captured from the official
@@ -207,7 +209,9 @@ The default P2P port is 9001; nodes accepting incoming connections additionally 
 - ★ **Pruning changes what is auditable, permanently.** A normal (even MegaMMR) node keeps
   headers + the live coin/MMR set; spent history and signature witnesses are gone on cascade.
   Consequences: (a) a third party cannot total an arbitrary address or enumerate a token's
-  holders — publishing a treasury address "for verification" proves nothing on Minima; (b)
+  holders from a standard node — publishing a treasury address "for verification" is checkable only
+  by someone running an UNPRUNED MegaMMR node (`coins megammr:true address:<a> tokenid:<id>`), and
+  past point-in-time balances are unrecoverable by anyone; (b)
   anything needing historical witnesses (signature forensics, reuse audits) requires an archive
   node run continuously from the relevant era — once cascaded, the data is permanently gone.
 - ★ **Anyone can create a token with any name — identity is the tokenid only.** Verify the full
@@ -215,3 +219,7 @@ The default P2P port is 9001; nodes accepting incoming connections additionally 
   two independent halves: `webvalidate` (a domain publishes this tokenid — provable) and
   `signature` (signed at mint). Token metadata is fixed at creation and **cannot be signed
   retrospectively** — an unsigned token's owner field is a claim, not proof.
+
+- **The Mx golden vector in core `Address.java`'s commented-out `main()` is stale/wrong.** It was only
+  printed, never asserted. Take address fixtures from a live node's `scripts` rows (`address` /
+  `miniaddress` pairs).

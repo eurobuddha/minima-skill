@@ -27,9 +27,19 @@ These are the failures that cost the most time. Every one is silent — nothing 
 - **SQL columns come back UPPERCASE.** `row.BLOCKNUMBER`, never `row.blockNumber`, regardless
   of how you cased the `CREATE TABLE`.
 - **Every MDS function is async.** Treating `MDS.cmd`/`MDS.sql`/`MDS.file.*` as synchronous
-  returns `undefined` and fails silently. Continue work **inside** the callback.
+  returns `undefined` and fails silently. Continue work **inside** the callback. (Exception: inside
+  `service.js`, `MDS.net.GET/POST` run their callback synchronously — see below.)
 
 ---
+
+- ★ **Exception: in `service.js`, `MDS.net.GET/POST` run their callback SYNCHRONOUSLY on the same thread.** A loop
+  that re-polls from inside the callback is unbounded recursion and StackOverflows the node's MDS engine. Make one
+  bounded request per `MDS_TIMER_10SECONDS`/`MDS_TIMER_60SECONDS`/`NEWBLOCK` event.
+- **Stock nodes refuse MDS net calls to loopback/private hosts** ("Blocked host URL.. use -allowallip"); any relay or
+  API a MiniDapp backend uses must be public (or the dev node runs `-allowallip`). Only an `https` relay is usable
+  from a MiniDapp page.
+- **`checkmode` exists only in MDS context** — a plain node answers "Command not found". A host-agnostic engine
+  should fall back to `status` (locked) for the password-locked case; `seedrandom` answers "DB locked!" there.
 
 ## Setup
 
@@ -813,4 +823,53 @@ These are pattern-level hazards, each stated as *hazard → what to do instead*.
   outweighs it strands users a few hundred bytes over budget. When a budget tightens, re-measure
   every consumer.
 - **Node.js 18+ RPC clients:** the node emits LF-only HTTP headers, which newer Node rejects with
-  `HPE_INVALID_HEADER_TOKEN` — pass `insecureHTTPParser: true` or every call fails.
+  `HPE_INVALID_HEADER_TOKEN` — pass `insecureHTTPParser: true` (works only with `node:http`;
+  `fetch`/undici cannot be made lenient) or start the node with `-rpccrlf`. See
+  `desktop-node-embedding.md` for one-connection-per-command and the UTF-16 Content-Length trap.
+
+- **One translation catalog, generated outputs, never hand-edited.** Generate Android XML, web
+  messages and desktop/iOS bundles from one catalog with a `--check` mode in CI; a hand edit to a
+  generated file broke the check and the i18n tests. Every new user-facing string — including every
+  server-side refusal message — needs a key in every language.
+- **Machine-translate in chunks and validate structurally:** placeholders preserved, plural
+  categories complete (Ukrainian and Russian use one/few/many/other), and script sanity (Ukrainian
+  text must not contain ы, э, ъ or ё). Translated docs must keep the English heading ids/count so
+  anchors work in every language.
+- **Name the Minima dollar token MxUSD in every user-facing string** (id
+  `0x7D39745FBD29049BE29850B55A18BF550E4D442F930F86266E34193D89042A90`); a legacy wire/file value may
+  carry another label — keep the wire value for compatibility, but translate at display.
+
+- ★ **Transaction ids are a node-wide namespace shared by every MiniDapp.** On nodes without a
+  transaction-command trust gate, a READ-trust MiniDapp could swap the contents of a WRITE app's
+  transaction between its `txnimport` and `txnsign`. Use unguessable txn ids, re-check the
+  transaction (`txncheck` + output comparison) right before `txnsign`, and prefer node builds that
+  gate `txn*` commands by trust level.
+- **A failed balance read is not zero.** Never publish a market, quote or "empty" state from a
+  `balance`/`coins` error or a malformed reply. Hold the last good value and retry. Seen
+  in production: an engine published a market at zero during a node `balance` crash, and another
+  halted all trading because one key list came back incomplete. Require two complete, well-formed
+  reads that agree before taking any drastic action.
+- **sql.js and similar WASM SQLite export a database with no tables as a 0-byte file.** Treat 0 bytes
+  as a fresh DB, but say so in the log and keep the empty file aside. Refuse (and keep) only a
+  non-empty file without the SQLite header or one that fails `quick_check`. Write saves through a
+  temp file + fsync + rename.
+- **Hosting a MiniDapp page outside MDS** (e.g. a desktop host that runs it as a hidden engine):
+  load it unchanged in a sandboxed frame with no network of its own and no host bridge object. Pass
+  relay traffic through an allow-list, and drive it through a small set of named actions. Keep any
+  long-poll hold below the host proxy's idle timeout (a 25 s hold under a 15 s idle limit looked
+  like a dead relay).
+
+## Driving a MiniDapp headlessly (E2E tests)
+
+```bash
+curl http://127.0.0.1:<rpc>/mds                       # every installed MiniDapp WITH its sessionid (RPC must be on)
+curl -k -X POST "https://127.0.0.1:<mdsport>/mdscommand_/cmd?uid=<sessionid>" --data 'balance'
+curl -k -X POST "https://127.0.0.1:<mdsport>/mdscommand_/sql?uid=<sessionid>" --data "SELECT * FROM mytable"
+```
+
+- The reply is the node's JSON `{status, pending, response, error}`; permissions follow the dapp's trust level, so a
+  WRITE dapp's session can sign. This is how to run a two-node fill test without a browser.
+- Browser-automation extensions cannot click through a fresh node's self-signed-cert interstitial; use this path,
+  or a headless browser with `--ignore-certificate-errors`.
+- A custom/forked node jar may ship with NO MDS classes (`-mdsenable` silently does nothing, `mds` is "Command not
+  found") — MiniDapp tests need a jar that has MDS.

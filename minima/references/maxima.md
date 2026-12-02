@@ -2,7 +2,6 @@
 
 > **Newer alternative:** the **keets** services layer offers E2E-encrypted pubkey messaging with store-and-forward mailboxes and P2P media hosting over Hyperswarm/DHT, with no Maxima hosts to configure — see `references/keets.md`. Maxima remains the messaging layer built into every stock node.
 
-
 Maxima is Minima's information transport layer: every Minima node also runs Maxima, letting nodes exchange end-to-end encrypted data (text, JSON, files, transaction data) peer-to-peer over the same network — without touching the blockchain. It powers MiniDapp-to-MiniDapp communication: chat apps (MaxSolo, Chatter), DEX order relays, payment-channel negotiation, multiplayer games.
 
 Full parameter dumps for `maxima`, `maxcontacts`, `maxextra`, `maxsign`, `maxverify`, and `maxcreate` live in `references/commands-node-network.md` — this file is the tutorial.
@@ -280,6 +279,23 @@ verification. ★ = reliability- or fund-critical.
   a dial-back from a relay on your own public IP proves nothing an external peer can use. Behind
   CGNAT, advertise nothing.
 
+- ★ **A node must keep re-learning its public address.** Stock behaviour asked peers "what address do
+  you see me from?" only while no host was set, i.e. once per boot. A host node started while on a
+  VPN (or before a dynamic-IP change) advertised the dead address until restart; its forwarded home
+  port still answered dial-backs on the REAL address, so every reachability check passed while
+  contacts dialed nowhere — masked for ~16 h because inbound mail still arrived via relay mailboxes.
+  Fix: ask every peer unless `-host` is pinned; a different PUBLIC answer replaces the learned
+  address, a private answer from a LAN peer is ignored. Diagnose: compare the node's `network`
+  `details.p2p.address` with an external what-is-my-IP check. Never start or roll host nodes from a
+  VPN.
+- **Relay mesh records go stale unless you re-dial.** A relay captured a verified peer's advertised
+  details (pool bit, service URLs) only at the FIRST verification dial, so discovery depended on which
+  peer happened to dial which (one relay listed 3 of 7 services, another all 7). Re-queue every
+  verified peer not dialed within ~10 min and let each re-claim refresh the record.
+- **Never advertise a wildcard bind address** (`0.0.0.0`, `::`) in a discovery list — for the first
+  second after a restart, before the host knew its public name, a relay announced one no client can
+  reach.
+
 ## Delivery semantics that survive production
 
 - ★ **"delivered: true" means "queued at a relay", not "received".** Build app-layer receipts
@@ -405,3 +421,51 @@ verification. ★ = reliability- or fund-critical.
   must equal the connection's source IP), keep a negative cache for failed/refusing peers.
 - **Compatibility-gate protocol rollouts:** a relay-side auth change must not reach the fleet
   until the clients that must answer it have updated, or pre-update clients lose delivery.
+
+## Large groups — "boards" (post once, read by many)
+
+- **Past ~12 members, stop fanning out.** A board post is ONE envelope, sealed under a shared
+  AES-256-GCM board key (per epoch) and signed by a per-board **pseudonym** key derived
+  deterministically from the member's seed and the board id, published to ≤3 pool relays; members
+  pull deltas by cursor on their existing heartbeat. Relays store ciphertext signed by pseudonyms,
+  enforce quotas/rate limits, and know nothing about membership. It rides the existing relay port as
+  two relay-addressed application strings — no new frame type, port or TLS front.
+- **Relays are disposable:** members hold full copies and re-seed a relay that forgot via idempotent
+  puts (only their own posts, rate-limited). Relays mirror by PULLING the boards they already host
+  from one mesh peer per tick (pull, not push: a relay only grows boards its own members gave it).
+  A full relay sheds the oldest posts of its least-read boards, never a whole board.
+- **Keep reads unlinkable:** sign pulls with a per-device reader pseudonym and use a fresh socket for
+  board traffic, or the relay ties the board to the reader's MAX# identity.
+- ★ **Persist membership; never rebuild it from a pruned log.** Rosters rebuilt from a post log that
+  prunes at N posts lost membership across restarts. Persist roster/names/keys, never prune control
+  posts, honour a welcome only from an admin, and chunk rosters and rekeys by BYTES under the wire
+  ceiling (unchunked remove/approve threw half-applied past ~135 members); stamp roster parts with the
+  admin's clock so newest wins out of order.
+- **One member set behind both the count and the list.** Screens that listed post authors while the
+  count used the roster showed "31 members" over a list of 10. And because a newcomer holds only the
+  CURRENT epoch key, hellos sealed under older epochs never introduce earlier members — every member
+  must re-hello after each rekey (persist the epoch it last helloed at). Known limit: a newcomer
+  cannot read posts sealed under epochs before their welcome.
+- **Page busy reads under the 256 KB package ceiling client-side:** a busy board's "newest 500 posts"
+  reply hit "reply too large"; the client halves the limit until the reply fits, which works against
+  every already-deployed host.
+- **Board notifications:** one notification per board (unread count + newest line), silent while
+  that board is on screen.
+
+## Payments inside chat
+
+- **Wire shape:** a typed chat message `state:"payment"` carrying `amt`, `tok` (tokenid), `tokname`
+  and `txid`; the ledger stores the tokenid, the bubble shows the name. Receivers/renderers handled
+  tokens long before senders did — audit every SEND path, not the renderer, when adding a token.
+- ★ **Gate any request field that changes WHAT money moves on a positive host capability.** An older
+  host silently ignores unknown RPC fields: a chat payment requested in MxUSD
+  (`0x7D39745FBD29049BE29850B55A18BF550E4D442F930F86266E34193D89042A90`) went through a host that
+  predated `tokenid` and paid MINIMA instead. The client must first read the host's status and refuse
+  unless it advertises the capability (e.g. `tokenPayments:true`) or meets a version floor.
+- **Token sends from a client-side signer:** scale the display amount by the token's own scale, fetch
+  every token input byte-exact with `coinexport` (node first, gateway fallback) and refuse a lossy
+  token descriptor BEFORE reserving any one-time key; validate a tokenid as `0x00` or exactly 64 hex
+  because it reaches a command string. For a wallet node, `send address:<a> amount:<n> tokenid:<id>`.
+- **Derive the tokenid from the same UI state the user sees.** An Android `RadioGroup` whose buttons
+  were added before stable ids were assigned lost exclusive selection (two currencies "selected");
+  assign ids first, select via the group, and fail closed on no valid selection.

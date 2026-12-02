@@ -10,7 +10,7 @@ Read these before writing a single line. Each one has burned real developers on 
 
 - **NO underscores in variable names.** Variables are `[a-z]+` — lowercase letters ONLY. `player_pick` does not throw a helpful error; the script silently fails to parse/execute. Use `playerpick`, `pp`, `hpk`.
 - **~1200-character script size limit (undocumented).** Scripts larger than roughly 1200 characters are silently rejected on-chain — no error, the transaction just never validates. Minify variable names to 2–3 chars and move rarely-used branches into MAST.
-- **Use `@COINAGE`, not `@BLOCK`, for timing.** Relative timelocks via `@COINAGE GT n` are reliable everywhere. Absolute `@BLOCK` deadlines have proven unreliable on some synced nodes, and `txncheck` cannot evaluate `@BLOCK`/`@COINAGE` at all (they depend on the block the tx lands in). Store a timeout duration in state and compare against `@COINAGE`.
+- **Prefer `@COINAGE` for relative windows.** `@COINAGE GT n` against a duration stored in state is reliable everywhere. An absolute `@BLOCK GT PREVSTATE(n)` deadline fixed at lock time also works on mainnet (thousands of HTLC swaps) — but Minima block time varies ~2.4×, so derive any wall-clock deadline from the fast end. `txncheck`/`runscript` cannot evaluate `@BLOCK`/`@COINAGE` at all (they depend on the block the tx lands in).
 - **Word operators are boolean; symbol operators are bitwise-on-HEX.** `AND OR XOR NAND NOR NXOR` operate on TRUE/FALSE only. The symbols `& | ^ ~ << >>` are bitwise, but **both operands must be HEX values** — they do not work on numbers. `5 XOR 3` is not bitwise math; `0x05 ^ 0x03` is.
 - **`NUMBER()` on a 32-byte hash overflows.** Never `NUMBER(SHA3(x))`. Truncate first: `NUMBER(SUBSET(0 4 h))` takes the first 4 bytes.
 - **`SUBSET` is `(start end hexdata)` — numbers first, and the second number is an END index, not a length.** Some older docs describe `SUBSET(HEX start length)`; the actual VM reads param 0 = start, param 1 = end (exclusive), param 2 = the hex data. `SUBSET(0 4 h)` = first 4 bytes of `h`. Same shape for `SUBSTR(start end string)`.
@@ -20,6 +20,13 @@ Read these before writing a single line. Each one has burned real developers on 
 - **`VERIFYOUT` keepstate must match the output's `storestate`.** Phase transition (coin recreated at the script address, carrying state): `VERIFYOUT(... TRUE)` + `txnoutput ... storestate:true`. Final payout to a wallet: `VERIFYOUT(... FALSE)` + `storestate:false`. A mismatch silently invalidates the transaction.
 
 ---
+
+- **No short-circuit evaluation; absent ports abort; `EQ` across types throws.** `A AND B` evaluates both sides, so
+  guard order cannot protect a `STATE(n)` read — any missing or mistyped port written by someone else fails the
+  whole branch.
+- **`LEN` on a STRING counts characters; `SHA2`/`SHA3` hash its UTF-8 bytes.** Put `ASSERT HEX(x) EQ x` before any
+  length check that a hash depends on.
+- **Duplicate state ports:** the VM reads the FIRST entry for a port that appears twice.
 
 ## 1. Overview & philosophy
 
@@ -361,7 +368,7 @@ mmrcreate nodes:["RETURN TRUE","RETURN FALSE"]
 Returns a `root` plus a per-leaf `proof`. Verify any leaf:
 
 ```
-mmrproof data:"RETURN TRUE" proof:0x0000010100...C7 root:0x0E3216...15
+mmrproof data:"RETURN TRUE" proof:<leaf proof hex from mmrcreate> root:0x0E321692DA8996A833F88EC8A73F3AA8A5E949AD12FF48207130C7AE6F9DC115
 ```
 
 Both leaves verify against the **same root** with **different proofs**.
@@ -372,13 +379,13 @@ Both leaves verify against the **same root** with **different proofs**.
 
 ```
 txncreate id:m
-txninput  id:m coinid:0x...           /* the MAST-locked coin */
-txnoutput id:m address:0xFF..AA amount:1
-txnscript id:m scripts:{"RETURN TRUE":"0x0000010100...C7"}
+txninput  id:m coinid:<full coinid>    /* the MAST-locked coin */
+txnoutput id:m address:<recipient address> amount:1
+txnscript id:m scripts:{"RETURN TRUE":"<leaf proof hex from mmrcreate>"}
 txnpost   id:m auto:true
 ```
 
-The JSON maps `script text → merkle proof`. For a single non-tree MAST script, leave the proof empty (`""`). If you skip `txnscript`, the post fails with `Script FAIL 0 MAST 0x72BE...` — the node has no way to know what code the root commits to. (`txnclear` wipes witness data if you need to retry.)
+The JSON maps `script text → merkle proof`. For a single non-tree MAST script, leave the proof empty (`""`). If you skip `txnscript`, the post fails with `Script FAIL 0 MAST <root>` — the node has no way to know what code the root commits to. (`txnclear` wipes witness data if you need to retry.)
 
 ### The explicit PROOF + EXEC pattern
 
@@ -391,7 +398,7 @@ ASSERT PROOF(script 0 proof 0 0x0E321692DA8996A833F88EC8A73F3AA8A5E949AD12FF4820
 EXEC script
 ```
 
-Spend with `state:{"0":"[RETURN TRUE]","1":"0x0000010100...C7"}`. `PROOF` takes the same arguments as the `mmrproof` command (the two `0`s are the sum-values, unused for plain trees). In production, still require a signature — either around the EXEC or inside every leaf block — otherwise anyone holding a valid leaf+proof can spend.
+Spend with `state:{"0":"[RETURN TRUE]","1":"<leaf proof hex from mmrcreate>"}`. `PROOF` takes the same arguments as the `mmrproof` command (the two `0`s are the sum-values, unused for plain trees). In production, still require a signature — either around the EXEC or inside every leaf block — otherwise anyone holding a valid leaf+proof can spend.
 
 ### Using MAST to beat the 1200-char limit
 
@@ -437,7 +444,7 @@ A native KISS VM test bench exists for scripted offline runs (fast iteration, CI
 |---|---|---|
 | Underscore in a variable name (`my_var`) | Silent parse failure — script just fails | Lowercase letters only: `myvar`, `mv` |
 | Script > ~1200 chars | Silently rejected on-chain, no error anywhere | 2–3 char variable names; move cold paths to MAST |
-| `@BLOCK` for deadlines | Unreliable on some synced nodes; untestable in `txncheck` | Store duration in state, check `@COINAGE GT dur` |
+| `@BLOCK` for deadlines | Untestable in `txncheck`; block time varies ~2.4× | Relative: store duration, check `@COINAGE GT dur`; absolute: `@BLOCK GT PREVSTATE(n)` with a margin from the fastest block time |
 | `VERIFYOUT(... FALSE)` but output built with `storestate:true` (or vice versa) | Tx silently invalid | keepstate TRUE + `storestate:true` for phase transitions; FALSE + `storestate:false` for payouts |
 | `XOR`/`AND` expecting bitwise math | Boolean result or type error | Word ops are boolean; `& \| ^ ~` need HEX operands; for entropy mixing use `SHA3(CONCAT(a b))` |
 | `NUMBER(SHA3(x))` | Overflow / failure on 32-byte hex | `NUMBER(SUBSET(0 4 SHA3(x)))` |

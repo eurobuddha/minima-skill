@@ -88,6 +88,27 @@ trust, counts or the key list change. A clean local counter is **not** proof of 
 public on-chain usage evidence must be displayed independently of it, and audits with
 missing/partial evidence must stay visibly incomplete rather than reporting "no reuse found."
 
+- **How block mode picks the leaf (verified in source):** index = max(current chain tip, the wallet's
+  last block-as-keyuses value + 1, the key's stored `uses` + 1). The index cannot go backwards on one
+  node, and raising a counter is safe up to the ceiling and, in block mode, not far above the tip (see the `keyuses:` ceiling bullet). Restoring a block-mode key **after** the tip has passed
+  its old position is therefore safe. A restored block-mode key reports `uses: 0`, so any app that gates
+  signing on "node uses ≥ recorded floor" will refuse to sign until you raise the counter. To fix it,
+  restore with `keyuses:` at or above the current block height:
+  ```
+  megammrsync action:resync host:<your-megammr-host:9001> phrase:"..." keys:<N> keyuses:<≥ current block height>
+  ```
+- ★★ **Block mode narrows the one-seed-two-signers risk. It does not remove it.** Two devices on the same
+  block-mode seed that each sign with the same key at the same tip, before either has seen the other's
+  spend, both pick index = tip and reuse the leaf. "One seed, one signer" still applies.
+- **Do not sign on a block-mode node until it has synced to the real tip.** During IBD the "tip" is a
+  stale, low height, so the leaf index comes from that height. Keys have been seen stuck at
+  `uses` ≈ a low height from signing done during IBD.
+- **Classic-era audit tools give false alarms on block-mode keys:** they read `uses` (≈ block height, in
+  the millions) as near-exhaustion or reuse, and they treat the classic leaf tier as the leaf. Audit
+  block-mode keys with the tier rules below, and use each key's own `size`/`depth`, never
+  `size == 64`. The branch source has already moved from 128×4 toward 192×4, so detect block mode with
+  `depth >= 4`, not `size == 128`.
+
 ## The tier rule — the most important detection filter
 
 A full Minima signature carries **multiple tiers**, one per level of the tree of trees. Only
@@ -104,6 +125,17 @@ one of them is one-time:
 > massive false positives from the by-design root/intermediate repeats, and the real signal is
 > buried. Filtering to the leaf tier is not an optimization — it is the difference between a
 > working detector and noise.
+
+- **Leaf tier differs by family. Never hardcode a tier index.** A signature's `prooflength` is **6 for
+  classic** (64 per level ⇒ Merkle depth 6, tiers 0–2, leaf = tier 2) and **7 for block mode**
+  (128 per level ⇒ depth 7, tiers 0–3, leaf = **tier 3**). `prooflength == 7` picks out every
+  block-mode address network-wide, with no device needed. A detector hardcoded to `tier = 2` reads a
+  block-mode *intermediate* as the leaf and false-flags it. Take the leaf as `MAX(tier)` **per address**.
+- **Distinct signatures is the tier-agnostic reuse measure.** WOTS is deterministic, and an intermediate
+  tier re-signs the same fixed child root, so all its signatures are byte-identical. A key that has
+  produced **≥ 2 distinct signature values** has signed ≥ 2 distinct messages. Counting distinct
+  `txnid` at a fixed tier is wrong on block-mode keys: a production rescue pipeline flagged 7 healthy
+  block-mode addresses that way and acted on them.
 
 ## How reuse actually happens (almost always operational, not malicious)
 
@@ -130,6 +162,13 @@ re-exposes already-spent leaves, exactly like an under-set `keyuses`.
 The common thread: the `uses` counter is the node's only memory of what has been spent, and
 anything that resets or diverges that counter without accounting for real on-chain history
 re-issues spent leaves.
+
+**4. ★ Restoring an old backup.** `restore` and `restoresync` raise every key's `uses` by a fixed
+**+256** (verified in source). `restoresync` advertises a `keyuses:` argument but rejects it, and
+`megammrsync … file:` silently ignores `keyuses:` because it runs a plain `restore` internally. If more
+than 256 signatures have been made since the backup was taken, the restored node re-issues spent leaves.
+After restoring any backup that is not brand-new, raise the counters explicitly (a phrase resync with a
+high `keyuses:`), or sweep to a fresh wallet.
 
 ## How to detect reuse — two independent methods
 
@@ -325,6 +364,19 @@ UI.
 **Dedupe leaf burn per signing key:** a transaction with N inputs at one address should consume
 1 leaf, not N — and a separate burn transaction needs its own dedupe list.
 
+- ★★ **`keyuses:` values have a hard ceiling, and going past it wraps to leaf 0.**
+  - The node keeps only the low 32 bits (`getAsInt`: 4294967296 is 0).
+  - A classic key (64×3) signs at leaf `keyuses`; at 262144 or above it starts again at leaf 0.
+    So 262143 is the last valid value for a single-signature command: `txnsign publickey:custom`,
+    `sendfrom`, `signfrom`, `consolidatefrom`, `createtokenfrom`.
+  - Commands that SET every key's uses (`megammrsync`/`archive`/`mysql` resyncs and imports,
+    `reset`, `vault` restorekeys/resetkeys, `keys action:createallkeys`) need HEADROOM. A restore
+    at 262143 left keys that signed once and then wrapped. Cap these at ~250,000.
+  - On block-as-keyuses wallets the figure is a floor under the block number (last signing value
+    268435454). Bound it at chain tip + a margin: a figure far above the tip makes every key stop
+    after one signature.
+  - Accept digits only: refuse `1e6`, `0x10` and padded values.
+
 ## The two key families do NOT migrate
 
 ★ The same seed under block-as-keyuses (128×4) produces **different public keys and addresses**
@@ -350,6 +402,12 @@ identities (pubkey/address) do not survive the switch.
   public key — derivation produced zero overlap with ground truth); group findings per coin
   address taken from the data itself.
 
+- **Group per address, never per root key.** A detector that grouped `(rootkey, publickey)` and then
+  joined each root key to *every* address sharing it spread one reused leaf across all its siblings. It
+  false-flagged 308 clean addresses in a public reuse feed. The fix is a per-address query on the
+  deepest tier with `COUNT(DISTINCT txnid)` (or distinct signatures). After the fix the feed dropped from
+  3,044 to 2,798 flagged addresses, and genuine reuse was kept.
+
 ## Seed handling in apps and services
 
 - ★ **A server identity/seed file is a spendable wallet seed — treat it as funds**: owner-only
@@ -374,3 +432,22 @@ identities (pubkey/address) do not survive the switch.
 - **BouncyCastle pin:** anything vendoring the Minima Winternitz signer (BC `gmss` classes) must
   pin `bcprov-jdk15on:1.69` — BC 1.71+/jdk18on removed those classes, and mixing jdk15on with
   jdk18on in one app is a duplicate-class build failure.
+
+- **Detect a second signer from the chain.** Every spend carries its signature on chain: page your relevant history,
+  verify each signature by your keys against its transaction id, read its leaf from the proof, and compare with a
+  durable record of what THIS install signed (written before the signature exists). A foreign signature at/above
+  your restore floor latches signing off ("this account is being used on another device") until the user confirms
+  and every counter is raised past what was seen. Two phones restored from the same words reused leaves within a
+  day otherwise.
+- **Several apps sharing one app-held key set can partition leaves:** only a TreeKey's BOTTOM leaf signs data (upper
+  leaves always sign their subtree root, identical and cacheable), so giving each app the bottom leaves with
+  `index mod N == slot` is safe — provided every sibling declares and honours its slot (fail closed otherwise).
+  Sharing ONE signer/counter is the alternative; excluding apps is not needed.
+- **A wall-clock-derived leaf floor needs a chain-checked clock.** An app that derived its minimum leaf from the
+  phone clock at restore stored a floor far in the future when the clock was wrong — exhausting every key for good.
+  Take the floor from the first time the chain vouches for, durably, raise-only; sign nothing while pending. Also
+  compute and warn the exhaustion date (128⁴ leaves at one leaf per 2 s runs out ~17 years after the epoch).
+- **Never use the node `sign` command for high-volume off-chain signatures** (orders, envelopes, heartbeats) — each
+  call consumes a WOTS leaf. Use a separate app key (e.g. Ed25519 derived via `seedrandom modifier:<app-domain>`).
+- **Upstream `Wallet.signData` is not synchronized** (a fork's is): two concurrent signers on an upstream node can
+  pick the same leaf — serialize all signing through one process-wide queue.

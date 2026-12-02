@@ -8,8 +8,8 @@ on-chain-proven knowledge pack that teaches any AI assistant how to build on and
 
 ```
 minima/                 the skill itself (Agent-Skill format)
-  SKILL.md              entry point: orientation, 24 critical rules, routing table
-  references/*.md       14 per-domain deep references
+  SKILL.md              entry point: orientation, 34 critical rules, routing table
+  references/*.md       18 per-domain deep references
 INSTALL.md              novice-friendly "add it to your AI" instructions (every major tool)
 build.sh                packages the distributables into dist/
 site/

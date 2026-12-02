@@ -323,6 +323,20 @@ Access surface for such a mirror: your own gateway, any public gateway via
 
 ---
 
+- **Archive snapshot vs current-only view:** if the full snapshot keeps every historical installer,
+  it outgrows small mirrors (one grew to ~55 GB). Build a second, current-only root by
+  MFS-copying the archive root and removing unreferenced files (`ipfs files cp` / `rm`). It
+  reuses the archive's blocks, so it costs no extra disk on the origin. Mirrors pin only the
+  current CID.
+- **On size-capped free pinning tiers, rotate unpin-first:** unpin superseded pins BEFORE pinning
+  the new CID. Pin-then-unpin briefly needs two snapshots of quota.
+- **Kubo wedges on ENOSPC:** after a full disk, leveldb keeps failing until the daemon is
+  restarted. Restart it again after any NAT or port-forward change, because AutoNAT caches its
+  verdict (in the case seen, a forwarded 4001 took fetch latency from 11 s to 1.4 s only after a
+  restart).
+- **Verify a published catalog with a cache-busting request.** A friendly URL served a stale HTTP
+  cache right after publish, while the immutable `/ipfs/<CID>/` path was correct.
+
 ## Release discipline for real-funds software (hard lessons)
 
 - ★ **NEVER change code without bumping versionCode+versionName: one logical change = one version
@@ -367,3 +381,26 @@ Access surface for such a mirror: your own gateway, any public gateway via
   constant across SKUs so companions work against either; two same-prefix nodes can't run
   simultaneously anyway (port bind) — a cheap port pre-flight probe with a plain warning covers
   the confusion.
+
+- **Desktop installers in a catalog:** a version counts as released only when its row exists for
+  EVERY platform you ship (e.g. mac-arm64, win-x64, linux-x64), each with its own sha256. CI
+  builds unsigned macOS DMGs when no signing secrets are present. Build, sign, notarize, staple
+  and verify the DMG locally, upload it over CI's copy, and only then update the catalog rows. A
+  catalog row was once committed pointing at a cut-off upload. Re-download and re-hash after
+  upload, every time.
+
+## Self-hosted F-Droid repo for a family of APKs
+
+- **Every APK needs `metadata/<packageId>.yml`**, or `fdroid update` skips it ("Ignoring package
+  without metadata"). Generate metadata from your store catalog, never overwrite hand-written
+  files, and check every APK against the catalog sha256 before indexing.
+- **Publish the add-repo link with the FULL index-signing fingerprint**
+  (`https://<host>/fdroid/repo?fingerprint=<64-hex>`) plus a QR code. The repo keystore and
+  `config.yml` (which holds its password) are the repo's identity: lose them and every subscribed
+  client is orphaned. Back them up outside the web root.
+- **Client ordering is not yours to set.** F-Droid clients sort by each package's `lastUpdated`
+  (the newest APK `added` date), and list categories alphabetically whatever `config.yml` says.
+  A batch import gets an arbitrary order. The only lever is rewriting the cached `added` dates in
+  `tmp/apkcache.json` and re-running `fdroid update`, and it affects only the default sort.
+- An F-Droid repo cannot serve desktop installers or zips. List those separately. Delete the
+  superseded APK when you add a new one, or both versions stay listed.
